@@ -44,6 +44,7 @@ def read_commands():
 def main():
     gpio = display = button_thread = lock_file = None
     owned = []
+    display_loaded = False
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     try:
@@ -113,9 +114,20 @@ def main():
                 raise ValueError('visible must be boolean')
             with contextlib.redirect_stdout(sys.stderr):
                 if visible:
-                    display.show('6702')
+                    if not display_loaded:
+                        # The installed HAT faces the caller upside down. Reverse
+                        # positions and rotate a/b/c segments onto d/e/f.
+                        segments = (0x7d, 0x07, 0x3f, 0x5b)
+                        display.ic.set_command(0x44)
+                        for position, bits in enumerate(reversed(segments)):
+                            rotated = ((bits & 7) << 3) | ((bits & 0x38) >> 3) | (bits & 0x40)
+                            display.ic.set_data(0xc0 + position, rotated)
+                        display_loaded = True
+                    display.on()
                 else:
-                    display.off()
+                    # Disable LEDs without clearing digit memory. Rewriting all
+                    # four digits on each blink shortens the readable interval.
+                    display.ic.set_command(0x80)
             emit(kind='display', seq=command['seq'], visible=visible)
     except Exception as error:
         emit(kind='error', error=str(error))

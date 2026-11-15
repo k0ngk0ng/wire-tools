@@ -19,6 +19,8 @@ BINARY = Path(os.environ.get('WIRECTL_TEST_BINARY', ROOT / 'bin/wirectl')).resol
 SCRATCH = ROOT / '.cache/e2e/plugins-process'
 EVIDENCE = ROOT / '.cache/evidence'
 PROOF = []
+# The installed HAT faces the caller upside down relative to the SDK labels.
+LEFT_PIN, RIGHT_PIN = 20, 16
 
 
 class PluginRuntime(Runtime):
@@ -68,10 +70,13 @@ class PluginsProcesses(unittest.TestCase):
         temp.replace(self.buttons)
 
     def press(self, pin):
+        key = {16: 's1', 20: 's2'}[pin]
         self.state(**{str(pin): 0})
-        time.sleep(.16)
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: s['buttons'][key],
+                 'button press acknowledged')
         self.state()
-        time.sleep(.12)
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: not s['buttons'][key],
+                 'button release acknowledged')
 
     def key(self, value, usage=205):
         with self.keys.open('a') as f:
@@ -113,7 +118,7 @@ class PluginsProcesses(unittest.TestCase):
         self.assertFalse(ready['display']['visible'])
         self.assertNotIn('handset', self.b.status(), 'Talk still owns a hardware listener')
         # Hold: one call only; releasing must not cancel it.
-        self.state(**{'16': 0})
+        self.state(**{str(LEFT_PIN): 0})
         wait_for(self.a.status, lambda s: s['call']['state'] == 'ringing', 'S1 outgoing call')
         time.sleep(.4)
         self.assertEqual(self.b.status()['call']['state'], 'dialing')
@@ -126,13 +131,13 @@ class PluginsProcesses(unittest.TestCase):
         self.assertTrue(any(not x['visible'] for x in displays))
         self.a.cli('talk','call','answer')
         active=wait_for(lambda:self.b.plugin('sakshat'),lambda s:s['call_state']=='active' and s['display']['visible'] and not s['display']['blinking'],'steady display')
-        self.press(20)
+        self.press(RIGHT_PIN)
         wait_for(self.a.status,lambda s:s['call']['state']=='idle','S2 hangup')
         wait_for(lambda:self.b.plugin('sakshat'),lambda s:not s['display']['visible'],'idle blank display')
         # Incoming call: the same S1 answers, S2 cancels/hangs up.
         self.a.cli('talk','call','dial')
         wait_for(self.b.status,lambda s:s['call']['state']=='ringing','incoming call')
-        self.press(16)
+        self.press(LEFT_PIN)
         wait_for(self.a.status,lambda s:s['call']['state']=='active','S1 incoming answer')
         self.state(fail=True)
         wait_for(lambda:self.b.plugin('sakshat'),lambda s:not s['online'] and bool(s.get('error')),'hardware failure reported')
@@ -153,25 +158,101 @@ class PluginsProcesses(unittest.TestCase):
 
     def test_held_at_start_restart_and_simultaneous_buttons(self):
         self.pair()
-        self.state(**{'16':0})
+        self.state(**{str(LEFT_PIN):0})
         self.b.cli('plugin','enable','sakshat')
         wait_for(lambda:self.b.plugin('sakshat'),lambda s:s['online'],'SDK ready')
         time.sleep(.3)
         self.assertEqual(self.a.status()['call']['state'],'idle')
-        self.state();time.sleep(.15)
-        self.press(16)
+        self.state()
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: not s['buttons']['s2'],
+                 'startup held button released')
+        self.press(LEFT_PIN)
         wait_for(self.a.status,lambda s:s['call']['state']=='ringing','fresh press after release')
-        self.press(20)
+        self.press(RIGHT_PIN)
         wait_for(self.a.status,lambda s:s['call']['state']=='idle','cancel outgoing')
-        self.state(**{'16':0,'20':0});time.sleep(.3)
+        self.state(**{str(LEFT_PIN):0,str(RIGHT_PIN):0});time.sleep(.3)
         self.assertEqual(self.a.status()['call']['state'],'idle','both buttons caused a dial')
-        self.state(**{'16':0})
+        self.state(**{str(LEFT_PIN):0})
         self.b.close()
         self.b.start()
         restored=wait_for(lambda:self.b.plugin('sakshat'),lambda s:s['enabled'] and s['online'],'enabled plugin restored')
         self.assertFalse(self.b.status()['active'],'plugin started an audio session at boot')
         self.assertFalse(restored['display']['visible'])
         PROOF.append({'test':self._testMethodName,'restart_did_not_dial':True,'held_start_ignored':True})
+
+    def test_sakshat_readable_rotated_display(self):
+        self.pair()
+        self.b.cli('plugin', 'enable', 'sakshat')
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: s['online'], 'SDK ready')
+        self.b.cli('talk', 'call', 'dial')
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'ringing', 'display call')
+        time.sleep(5)
+        rows = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        visible = [row for row in rows if row['operation'] == 'display' and row['visible']]
+        self.assertGreaterEqual(len(visible), 2, 'slow blink did not repeat')
+        for row in visible:
+            self.assertEqual(row['segments'], [0x5b, 0x3f, 0x38, 0x6f],
+                             '6702 must rotate positions and segments by 180 degrees')
+        changes = []
+        for row in rows:
+            if row['operation'] == 'display' and (not changes or row['visible'] != changes[-1]['visible']):
+                changes.append(row)
+        intervals = []
+        for first, second in zip(changes, changes[1:]):
+            if first['visible']:
+                duration = second['time'] - first['time']
+                self.assertGreaterEqual(duration, 1.2, 'digits disappeared too quickly to read')
+                intervals.append(duration)
+        self.assertTrue(intervals)
+        self.assertEqual(sum(row['operation'] == 'segment' for row in rows), 4,
+                         'blinking must preserve segment memory instead of rewriting every digit')
+        self.a.cli('talk', 'call', 'answer')
+        wait_for(lambda: self.b.plugin('sakshat'),
+                 lambda s: s['call_state'] == 'active' and s['display']['visible'] and not s['display']['blinking'],
+                 'connected steady display')
+        self.press(RIGHT_PIN)
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: not s['display']['visible'],
+                 'hung up display off')
+        PROOF.append({'test': self._testMethodName, 'rotated_segments': visible[0]['segments'],
+                      'visible_intervals': intervals, 'segment_writes_while_blinking': 4})
+
+    def test_sakshat_left_dials_answers_right_cancels_rejects_and_hangs_up(self):
+        self.pair()
+        self.b.cli('plugin', 'enable', 'sakshat')
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: s['online'], 'SDK ready')
+        self.press(RIGHT_PIN)
+        self.assertEqual(self.b.status()['call']['state'], 'idle', 'right key dialed while idle')
+        self.press(LEFT_PIN)
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'ringing', 'left key dials')
+        self.a.cli('talk', 'call', 'answer')
+        wait_for(self.b.status, lambda s: s['call']['state'] == 'active', 'outgoing answered')
+        self.press(LEFT_PIN)
+        self.assertEqual(self.b.status()['call']['state'], 'active', 'left key ended an active call')
+        self.press(RIGHT_PIN)
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'idle', 'right key hangs up')
+        self.press(LEFT_PIN)
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'ringing', 'left key dials again')
+        self.press(LEFT_PIN)
+        self.assertEqual(self.b.status()['call']['state'], 'dialing', 'left key cancelled dialing')
+        self.press(RIGHT_PIN)
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'idle', 'right key cancels dialing')
+        self.a.cli('talk', 'call', 'dial')
+        wait_for(self.b.status, lambda s: s['call']['state'] == 'ringing', 'incoming call')
+        self.press(RIGHT_PIN)
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'idle', 'right key rejects incoming')
+        self.a.cli('talk', 'call', 'dial')
+        wait_for(self.b.status, lambda s: s['call']['state'] == 'ringing', 'second incoming call')
+        self.state(**{str(LEFT_PIN): 0})
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'active', 'left key answers')
+        time.sleep(.5)
+        self.assertEqual(self.a.status()['call']['state'], 'active', 'held answer button hung up')
+        self.state()
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: not s['buttons']['s2'], 'answer released')
+        self.press(RIGHT_PIN)
+        wait_for(self.a.status, lambda s: s['call']['state'] == 'idle', 'right key hangs up incoming call')
+        wait_for(lambda: self.b.plugin('sakshat'), lambda s: not s['display']['visible'], 'display off')
+        PROOF.append({'test': self._testMethodName, 'physical_left_pin': LEFT_PIN,
+                      'physical_right_pin': RIGHT_PIN, 'held_answer_did_not_hang_up': True})
 
     def test_spacetouch_is_optional_and_uses_talk_api(self):
         self.pair()

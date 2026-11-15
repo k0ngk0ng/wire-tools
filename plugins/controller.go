@@ -192,7 +192,7 @@ func (c *controller) render() {
 	}
 	visible := c.call == "active"
 	if c.call == "dialing" || c.call == "ringing" {
-		visible = int(time.Since(c.blinkSince)/(500*time.Millisecond))%2 == 0
+		visible = time.Since(c.blinkSince)%(3*time.Second) < 2*time.Second
 	}
 	if c.displaySent && visible == c.displayVisible {
 		return
@@ -263,14 +263,15 @@ func (c *controller) buttons(values map[string]bool, initial bool, at time.Time)
 	if !c.direct.Load() {
 		return
 	}
-	// A simultaneous hangup press wins over dial/answer.
-	if fresh["s2"] {
+	// With the HAT mounted upside down, SDK s1 is the caller's right key.
+	// Its dedicated hangup press wins over the left dial/answer key.
+	if fresh["s1"] {
 		if c.call != "idle" {
 			c.action("hangup")
 		}
 		return
 	}
-	if fresh["s1"] {
+	if fresh["s2"] {
 		switch c.call {
 		case "idle":
 			c.action("dial")
