@@ -15,6 +15,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import urllib.error
@@ -113,6 +114,75 @@ def wait_for(fetch, predicate, label, timeout=15):
     raise AssertionError('timed out waiting for ' + label)
 
 
+class DatagramLink:
+    def __init__(self, a, b):
+        self.targets = {}
+        for name, address in (('a', a), ('b', b)):
+            host, port = address.rsplit(':', 1)
+            self.targets[name] = (host, int(port))
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', 0))
+        self.sock.settimeout(.02)
+        self.address = '%s:%d' % self.sock.getsockname()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.blocked = False
+        self.loss = {'a': 0, 'b': 0}
+        self.events = []
+        self.saved = {}
+        self.started = time.monotonic()
+        self.error = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    data, source = self.sock.recvfrom(2048)
+                except (socket.timeout, ConnectionResetError):
+                    continue
+                name = next((n for n, target in self.targets.items() if target == source), None)
+                if name is None:
+                    continue
+                with self.lock:
+                    control = len(data) == 99
+                    dropped = self.blocked or control and self.loss[name] > 0
+                    if control and self.loss[name] > 0:
+                        self.loss[name] -= 1
+                    if control:
+                        self.saved[name] = data
+                    if not dropped:
+                        self.sock.sendto(data, self.targets['b' if name == 'a' else 'a'])
+                    self.events.append({'time': time.monotonic() - self.started,
+                                        'source': name, 'bytes': len(data), 'dropped': dropped})
+        except OSError as error:
+            self.error = str(error)
+
+    def snapshot(self, after=0, source=None):
+        with self.lock:
+            return [dict(e) for e in self.events if e['time'] >= after and
+                    (source is None or e['source'] == source)]
+
+    def drop(self, source, count):
+        with self.lock:
+            self.loss[source] = count
+            return time.monotonic() - self.started
+
+    def block(self, blocked):
+        with self.lock:
+            self.blocked = blocked
+
+    def replay(self, source, data):
+        with self.lock:
+            self.sock.sendto(data, self.targets['b' if source == 'a' else 'a'])
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+
 class TalkProcesses(unittest.TestCase):
     def setUp(self):
         self.path = SCRATCH / self._testMethodName
@@ -147,6 +217,110 @@ class TalkProcesses(unittest.TestCase):
         wait_for(self.b.status, lambda s: len(s.get('peers', [])) == 1, 'second peer discovery')
         self.assertEqual(self.a.status()['mode'], mode)
         self.assertEqual(self.b.status()['mode'], mode)
+
+    def relay_direct(self):
+        self.pair('direct')
+        addresses = [runtime.status()['listen'] for runtime in (self.a, self.b)]
+        link = DatagramLink(*addresses)
+        self.addCleanup(link.close)
+        for runtime in (self.a, self.b):
+            runtime.cli('talk', 'leave')
+            config_path = runtime.home / 'talk/config.json'
+            config = json.loads(config_path.read_text())
+            config['peers'] = [link.address]
+            config_path.write_text(json.dumps(config) + '\n')
+        for runtime in (self.a, self.b):
+            runtime.cli('talk', 'join')
+        for runtime in (self.a, self.b):
+            wait_for(runtime.status, lambda s: len(s.get('peers', [])) == 1,
+                     'discovery through UDP relay')
+        self.addCleanup(lambda: (EVIDENCE / (self._testMethodName + '-udp.json')).write_text(
+            json.dumps({'events': link.snapshot(), 'error': link.error}, indent=2) + '\n'))
+        time.sleep(1.5)
+        return link
+
+    def test_direct_standby_heartbeat_rate_and_offline_deadline(self):
+        link = self.relay_direct()
+        started = time.monotonic() - link.started
+        time.sleep(3.2)
+        for source in ('a', 'b'):
+            events = link.snapshot(started, source)
+            self.assertIn(len(events), (3, 4), (source, events))
+            self.assertTrue(all(e['bytes'] == 99 for e in events), events)
+            gaps = [b['time'] - a['time'] for a, b in zip(events, events[1:])]
+            self.assertTrue(all(.7 < gap < 1.3 for gap in gaps), gaps)
+        self.assertEqual(self.a.status()['sent_frames'], 0)
+        self.assertEqual(self.b.status()['received_frames'], 0)
+        link.block(True)
+        last = {source: max(e['time'] for e in link.snapshot(source=source) if not e['dropped'])
+                for source in ('a', 'b')}
+        offline = {}
+        while len(offline) < 2 and time.monotonic() - link.started < max(last.values()) + 7.5:
+            for name, runtime, source in (('a', self.a, 'b'), ('b', self.b, 'a')):
+                status = runtime.status()
+                elapsed = time.monotonic() - link.started - last[source]
+                if elapsed < 5.9:
+                    self.assertEqual(len(status['peers']), 1, (name, elapsed))
+                if not status['peers'] and name not in offline:
+                    offline[name] = elapsed
+            time.sleep(.03)
+        self.assertEqual(set(offline), {'a', 'b'})
+        self.assertTrue(all(5.9 <= elapsed < 6.5 for elapsed in offline.values()), offline)
+        link.block(False)
+        for runtime in (self.a, self.b):
+            wait_for(runtime.status, lambda s: len(s['peers']) == 1, 'rediscovery after outage')
+        PROOF.append({'test': self._testMethodName, 'standby_interval_seconds': 1,
+                      'offline_after_last_packet_seconds': offline})
+
+    def test_direct_state_bursts_survive_loss_and_settle(self):
+        link = self.relay_direct()
+
+        def action(runtime, source, action, remote, state):
+            started = link.drop(source, 2)
+            runtime.cli('talk', 'call', action)
+            wait_for(remote.status, lambda s: s['call']['state'] == state,
+                     action + ' through two lost control packets', timeout=.5)
+            events = [e for e in link.snapshot(started, source) if e['bytes'] == 99]
+            self.assertGreaterEqual(len(events), 3, events)
+            self.assertLess(events[0]['time'] - started, .2, events)
+            self.assertLess(events[2]['time'] - events[0]['time'], .4, events)
+            self.assertTrue(all(e['dropped'] for e in events[:2]), events)
+            responses = [e for e in link.snapshot(events[2]['time'], 'b' if source == 'a' else 'a')
+                         if e['bytes'] == 99]
+            if not responses:
+                time.sleep(.15)
+                responses = [e for e in link.snapshot(events[2]['time'], 'b' if source == 'a' else 'a')
+                             if e['bytes'] == 99]
+            self.assertTrue(responses, action)
+            self.assertLess(responses[0]['time'] - events[2]['time'], .2, responses)
+            time.sleep(1.3)
+            settled = time.monotonic() - link.started
+            time.sleep(2.2)
+            for name in ('a', 'b'):
+                controls = [e for e in link.snapshot(settled, name) if e['bytes'] == 99]
+                self.assertIn(len(controls), (2, 3), (action, name, controls))
+            return {'action': action, 'delivery_seconds': events[2]['time'] - started}
+
+        results = []
+        results.append(action(self.a, 'a', 'dial', self.b, 'ringing'))
+        with link.lock:
+            stale_dial = link.saved['a']
+        results.append(action(self.b, 'b', 'answer', self.a, 'active'))
+        results.append(action(self.a, 'a', 'hangup', self.b, 'idle'))
+        link.replay('a', stale_dial)
+        time.sleep(.2)
+        self.assertEqual(self.b.status()['call']['state'], 'idle')
+        results.append(action(self.b, 'b', 'dial', self.a, 'ringing'))
+        results.append(action(self.a, 'a', 'hangup', self.b, 'idle'))
+        results.append(action(self.a, 'a', 'dial', self.b, 'ringing'))
+        results.append(action(self.a, 'a', 'hangup', self.b, 'idle'))
+        settled = time.monotonic() - link.started
+        time.sleep(.3)
+        self.assertTrue(all(e['bytes'] == 99 for e in link.snapshot(settled)))
+        for runtime in (self.a, self.b):
+            self.assertEqual(runtime.status()['call']['state'], 'idle')
+        PROOF.append({'test': self._testMethodName, 'transitions': results,
+                      'stale_dial_rejected': True, 'standby_restored': True})
 
     def transfer_and_record(self, phase='initial'):
         recording = self.b.home / ('received-' + phase + '.wav')

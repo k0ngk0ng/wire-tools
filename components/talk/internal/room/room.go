@@ -242,12 +242,9 @@ func (r *Room) Run(ctx context.Context) error {
 	}
 }
 func (r *Room) sendLoop(ctx context.Context) {
-	interval := time.Second
-	if r.direct != nil {
-		interval = 250 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	retries := 0
 	var seq uint64
 	send := func(kind byte, body []byte) {
 		seq++
@@ -299,10 +296,20 @@ func (r *Room) sendLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			announce()
+			if retries > 0 {
+				retries--
+			}
+			if retries > 0 {
+				timer.Reset(100 * time.Millisecond)
+			} else {
+				timer.Reset(time.Second)
+			}
 		case <-r.wake:
 			announce()
+			retries = 10
+			timer.Reset(100 * time.Millisecond)
 		case frame := <-r.audio:
 			send(voice, frame)
 		}

@@ -45,6 +45,9 @@ func (r *Room) endCallLocked(now time.Time) {
 	if d.token != [16]byte{} {
 		d.ended[d.token] = now.Add(time.Minute)
 	}
+	if d.state != 0 {
+		r.notifyCallLocked()
+	}
 	d.state, d.tone = 0, 0
 	r.selfLevels = levelWindow{}
 	r.mixer.Clear()
@@ -122,11 +125,17 @@ func (r *Room) CallAction(action string) error {
 	default:
 		return fmt.Errorf("unknown call action")
 	}
+	if action != "hangup" {
+		r.notifyCallLocked()
+	}
+	return nil
+}
+
+func (r *Room) notifyCallLocked() {
 	select {
 	case r.wake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 // Repeated encrypted state advertisements tolerate UDP loss. Packet sequence
@@ -177,9 +186,11 @@ func (r *Room) receiveDirectLocked(p packet, now time.Time) bool {
 				d.ended[d.token] = now.Add(time.Minute)
 			}
 			d.token, d.state, d.since, d.tone = token, 2, now, 0
+			r.notifyCallLocked()
 		}
 	} else if state == 3 && d.token == token && d.state == 1 {
 		d.state, d.tone = 3, 0
+		r.notifyCallLocked()
 	}
 	return true
 }
