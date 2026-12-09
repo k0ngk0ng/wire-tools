@@ -1,12 +1,12 @@
 {
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Local APIs and CLI for encrypted connections, downloads and voice",
   "homepage": "https://github.com/k0ngk0ng/wire-tools",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.4/wirectl-1.0.4-windows-amd64.zip",
-      "hash": "ad9efef738f1196675c2cc496f9d8bc50cf262c7b08a10bb6bba3fd6c477591e"
+      "url": "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.5/wirectl-1.0.5-windows-amd64.zip",
+      "hash": "44f6f2396c5343e2b01ef390bcba9cfd0fcde719c95ab1a4c4e85760d6f5b6b7"
     }
   },
   "bin": "bin/wirectl.exe",

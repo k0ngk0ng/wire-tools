@@ -2,22 +2,22 @@
 class Wirectl < Formula
   desc "Local APIs and CLI for encrypted connections, downloads and voice"
   homepage "https://github.com/k0ngk0ng/wire-tools"
-  version "1.0.4"
+  version "1.0.5"
   license all_of: ["MIT", "GPL-2.0-or-later", "LGPL-2.1-or-later"]
 
   on_macos do
     depends_on arch: :arm64
-    url "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.4/wirectl-1.0.4-darwin-arm64.tar.gz"
-    sha256 "39f669079b56a9b90535cc7b044749bb27f54f4fddb409ce3ceac41b22167568"
+    url "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.5/wirectl-1.0.5-darwin-arm64.tar.gz"
+    sha256 "6310b53cd3cf08e539c84d8d4dee99e5737d6b3ecd31312c9043213dd4587aff"
   end
   on_linux do
     on_arm do
-      url "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.4/wirectl-1.0.4-linux-arm64.tar.gz"
-      sha256 "57324e36f4c2312253df302bb26d1f8ecbadf9476262ef58223d331906dfcd21"
+      url "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.5/wirectl-1.0.5-linux-arm64.tar.gz"
+      sha256 "9127d4fc3c5836174649be26fdf697d23e1992f720cc0b6761e5fc98108f675c"
     end
     on_intel do
-      url "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.4/wirectl-1.0.4-linux-amd64.tar.gz"
-      sha256 "608e5c65e739be80bb7187ff0a748ed76ca5ec37c236b445529af0b54c95db6a"
+      url "https://github.com/k0ngk0ng/wire-tools/releases/download/v1.0.5/wirectl-1.0.5-linux-amd64.tar.gz"
+      sha256 "28d4f0eee82d07f5e3903e233dd9865011bc0c7d3f251990a353fe67c3631590"
     end
   end
 
